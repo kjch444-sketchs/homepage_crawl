@@ -3,6 +3,7 @@
 import argparse
 import csv
 import hashlib
+import json
 import shutil
 from collections import Counter
 from datetime import datetime
@@ -11,7 +12,7 @@ from pathlib import Path
 from openpyxl import load_workbook
 
 from mvno_notify import lowest_price_rows
-from mvno_price_analysis import diagnostic_failures, prepare_report
+from mvno_price_analysis import diagnostic_failures, failed_providers, prepare_report
 
 
 FIELDS = ("run_stamp", "run_id", "file", "plans", "rs_violations", "rm_violations",
@@ -83,6 +84,23 @@ def record(report, stamp, run_id, run_url, history, diagnostics_dir=None):
     previous, previous_stamp, baseline_issue = _comparison_baseline(history, stamp, run_id)
     diagnostic_status = diagnostic_failures(stamp, run_id, diagnostics_dir or Path(__file__).resolve().parent)
     prepare_report(report, previous, stamp, previous_stamp, lowest_price_rows, baseline_issue, diagnostic_status)
+    book = load_workbook(report, read_only=True, data_only=True)
+    try:
+        incomplete = failed_providers(book)
+    finally:
+        book.close()
+    if incomplete:
+        # The workflow still uploads/sends this report, but its rows never replace
+        # the last complete comparison baseline or enter the normal history index.
+        marker = history / "last_incomplete.json"
+        temporary = marker.with_suffix(".tmp")
+        temporary.write_text(json.dumps({
+            "run_stamp": stamp, "run_id": run_id, "run_url": run_url,
+            "plans": stats["plans"], "unavailable_providers": sorted(incomplete),
+        }, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        temporary.replace(marker)
+        print(f"일부 수집 보고서: 정상 이력/비교 기준 유지 / 미집계 {', '.join(sorted(incomplete))}")
+        return
     shutil.copy2(report, target)
     digest = hashlib.sha256(target.read_bytes()).hexdigest()
     index = history / "runs.csv"

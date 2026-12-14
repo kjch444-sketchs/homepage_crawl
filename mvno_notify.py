@@ -43,7 +43,7 @@ def guide_sections(report):
         wb.close()
 
 
-def _mail_table(title, headers, rows):
+def _mail_table(title, headers, rows, empty_text="해당 없음"):
     def cell(value):
         if value is None:
             return "", "left"
@@ -63,7 +63,7 @@ def _mail_table(title, headers, rows):
         parts.append(f'<th style="border:1px solid #cfd8e3;background:#D9EAF7;padding:7px;text-align:center;">{html.escape(header)}</th>')
     parts.append("</tr>")
     if not rows:
-        parts.append(f'<tr><td colspan="{len(headers)}" style="border:1px solid #cfd8e3;padding:8px;text-align:center;color:#666;">해당 없음</td></tr>')
+        parts.append(f'<tr><td colspan="{len(headers)}" style="border:1px solid #cfd8e3;padding:8px;text-align:center;color:#666;">{html.escape(empty_text)}</td></tr>')
     for row in rows:
         parts.append("<tr>")
         for value in row:
@@ -74,21 +74,23 @@ def _mail_table(title, headers, rows):
 
 
 def _render_daily_report(source, rs_rows, rm_rows, lowest_rows, attachment_name, lowest_note="",
-                         change_note="", change_rows=()):
+                         change_note="", change_rows=(), coverage_note=""):
     guide_headers = ("사업자", "요금제 명", "월 요금", "할인 기간", "기간 이후 요금")
     intro = "자동 크롤링 및 가이드 점검 결과입니다."
     safe_name = html.escape(attachment_name)
+    guide_empty = "수집 완료분에서 발견 없음 (누락 사업자는 미집계)" if coverage_note else "해당 없음"
     return "".join([
         '<!doctype html><html><body style="font-family:Arial,Malgun Gothic,sans-serif;color:#222;line-height:1.5;">',
         '<div style="max-width:1400px;margin:0 auto;">',
         f'<h2 style="color:#17365D;margin-bottom:4px;">{html.escape(source)} 요금제 Daily Report</h2>',
         f'<p style="color:#666;margin-top:0;">{intro}</p>',
+        f'<p style="color:#8A4A12;">{html.escape(coverage_note)}</p>' if coverage_note else "",
         (_mail_table(MAIL_BLOCK, ("요금제군", "직전 최저가(원)", "직전 최저가 사업자·망",
                                    "이번 최저가(원)", "이번 최저가 사업자·망", "변화"), change_rows)
          if change_rows else f'<h3 style="margin:24px 0 8px;color:#1F4E78;">{MAIL_BLOCK}</h3>'),
         f'<p style="color:#666;font-size:12px;">{html.escape(change_note)}</p>' if change_note else "",
-        _mail_table("RS 요금제 가이드 위반", guide_headers, rs_rows),
-        _mail_table("RM 요금제 가이드 위반", guide_headers, rm_rows),
+        _mail_table("RS 요금제 가이드 위반", guide_headers, rs_rows, guide_empty),
+        _mail_table("RM 요금제 가이드 위반", guide_headers, rm_rows, guide_empty),
         _mail_table("요금제군별 최저가", ("요금제군", "사업자·망", "월 요금(원)"), lowest_rows),
         f'<p style="color:#666;font-size:12px;">{html.escape(lowest_note)}</p>' if lowest_note else "",
         f'<p style="margin-top:28px;color:#666;">상세 내용은 첨부된 <b>{safe_name}</b> 파일을 확인해 주세요.</p>',
@@ -144,6 +146,7 @@ def lowest_price_rows(report, *, quality=False, providers=None):
     wb = load_workbook(report, read_only=True, data_only=True)
     try:
         mapping, names, extras = _reference_groups(wb)
+        failures = failed_providers(wb)
         minimums = {}
         invalid, found_providers = set(), set()
         for carrier, plan, voice, text, data, network, _, monthly in wb["홈페이지"].iter_rows(
@@ -156,6 +159,8 @@ def lowest_price_rows(report, *, quality=False, providers=None):
             # A blank carrier cannot safely be excluded by coverage and still
             # blocks comparison for its otherwise identifiable group.
             if providers is not None and carrier and carrier not in providers:
+                continue
+            if carrier in failures:
                 continue
             group = mapping[key] if key in mapping else extras.get(_high_data_capacity(data))
             if not group:
@@ -177,7 +182,6 @@ def lowest_price_rows(report, *, quality=False, providers=None):
                 continue
             amount, winners = minimums[group]
             rows.extend((group, carrier, network, amount) for carrier, network in sorted(winners))
-        failures = failed_providers(wb)
         if not quality:
             return rows, bool(failures)
         definitions = {group: set() for group in names}
@@ -203,6 +207,17 @@ def _compact_lowest_rows(rows):
             for group, (price, winners) in groups.items()]
 
 
+def report_coverage_note(report):
+    wb = load_workbook(report, read_only=True, data_only=True)
+    try:
+        missing = sorted(failed_providers(wb))
+    finally:
+        wb.close()
+    if not missing:
+        return ""
+    return "미집계 사업자: " + ", ".join(missing) + ". 아래는 정상 수집분 기준입니다."
+
+
 def email_body(sections, report, attachment_name):
     guide_rows = {
         label: [row[1:] for section in sections if f" {label} " in section["title"]
@@ -217,19 +232,22 @@ def email_body(sections, report, attachment_name):
     change_note, change_rows = read_mail_change(report)
     return _render_daily_report(
         "홈페이지", guide_rows["RS"], guide_rows["RM"], _compact_lowest_rows(lowest_rows), attachment_name, note,
-        change_note, change_rows
+        change_note, change_rows, report_coverage_note(report)
     )
 
 
 def telegram_messages(sections, report):
     lines = ["홈페이지 가이드 위반"]
+    coverage_note = report_coverage_note(report)
+    if coverage_note:
+        lines.append(coverage_note)
     for label in ("RS", "RM"):
         section = next((s for s in sections if f" {label} " in s["title"]), None)
         if section is None:
             raise RuntimeError(f"가이드위반 시트에서 {label} 구역을 찾지 못했습니다")
         lines.append(f"\n[{label}]")
         if not section["rows"]:
-            lines.append("없음.")
+            lines.append("수집 완료분에서 발견 없음." if coverage_note else "없음.")
         for _, carrier, plan, monthly, period, after in section["rows"]:
             lines.append(f"• {carrier} | {plan} | {monthly}원 / {period if period is not None else '-'}개월 / 이후 {after if after is not None else '-'}원")
     # 한 항목이 아주 길더라도 텔레그램의 메시지 제한을 넘지 않도록 분할.

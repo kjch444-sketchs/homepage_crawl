@@ -6,8 +6,10 @@ import json
 import argparse
 import os
 import time
+import traceback
 from mvno_easy import crawl_easy
 from mvno_shake import crawl_shake
+from mvno_price_analysis import failed_providers, normalized
 from collections import Counter, defaultdict
 from copy import copy
 from datetime import date, datetime, timedelta, timezone
@@ -63,18 +65,24 @@ def is_prepaid(row):
                for field in ("요금제", "요금구분"))
 
 
-def type_pages(page, label, existing_urls, selector):
+def type_pages(page, label, existing_urls, selector, *, stop_on_outage=False):
     """Check T001–T030; removed/empty codes may legitimately disappear."""
     base = existing_urls[0].split("?type=")[0]
     known = {url.split("?type=")[-1] for url in existing_urls}
     seen = set()
     active = 0
-    for code in TYPE_CODES:
+    consecutive_unreachable = 0
+    seed_codes = [url.split("?type=")[-1] for url in existing_urls]
+    codes = list(dict.fromkeys(seed_codes + TYPE_CODES)) if stop_on_outage else TYPE_CODES
+    for code in codes:
         url = f"{base}?type={code}"
         for attempt in range(1, 4):
+            status = None
             try:
                 response = page.goto(url, wait_until="domcontentloaded", timeout=30000)
                 status = response.status if response else 0
+                if status in (200, 404, 410):
+                    consecutive_unreachable = 0
                 if status in (404, 410):
                     if code in known:
                         print(f"{label} {code}: 페이지 종료 (HTTP {status})")
@@ -99,8 +107,10 @@ def type_pages(page, label, existing_urls, selector):
                 active += 1
                 yield url
                 break
-            except PlaywrightError as exc:
-                transient = any(x in str(exc) for x in (
+            except (PlaywrightError, RuntimeError) as exc:
+                if not stop_on_outage and not isinstance(exc, PlaywrightError):
+                    raise
+                transient = (stop_on_outage and status in (500, 502, 503, 504)) or any(x in str(exc) for x in (
                     "ERR_CONNECTION_RESET", "ERR_CONNECTION_TIMED_OUT",
                     "ERR_TIMED_OUT", "ERR_NETWORK_CHANGED", "Timeout 30000ms exceeded",
                     "chrome-error://chromewebdata/", "Navigation to",
@@ -109,8 +119,14 @@ def type_pages(page, label, existing_urls, selector):
                     raise
                 if attempt == 3:
                     # 누락된 코드가 삭제된 요금제로 집계되지 않도록 사업자 전체를 비교에서 제외.
-                    COLLECTION_FAILURES[label] = f"{code} 접속 3회 실패: {str(exc).splitlines()[0]}"
-                    print(f"⚠️ {label} {code}: 3회 접속 실패, 이 코드는 제외하고 다음 코드로 진행")
+                    detail = f"{code} 접속 3회 실패: {type(exc).__name__}: {str(exc).splitlines()[0]}"
+                    COLLECTION_FAILURES.setdefault(label, detail)
+                    print(f"⚠️ {label} {detail}")
+                    consecutive_unreachable += 1
+                    if stop_on_outage and consecutive_unreachable >= 2:
+                        raise RuntimeError(
+                            f"연속 2개 유형 접속 실패, 나머지 유형 조회 중단: {detail}"
+                        ) from exc
                     break
                 print(f"{label} {code} 접속 재시도 {attempt}/3")
                 page.wait_for_timeout(2000 * attempt)
@@ -350,7 +366,7 @@ def crawl_asia(page):
 
 def crawl_sugar(page):
     rows = []
-    for url in type_pages(page, "슈가모바일", SUGAR_URLS, ".card_list_item"):
+    for url in type_pages(page, "슈가모바일", SUGAR_URLS, ".card_list_item", stop_on_outage=True):
         cards = page.locator(".card_list_item")
         for i in range(cards.count()):
             card = cards.nth(i)
@@ -606,6 +622,7 @@ def crawl_kg(page):
 
     print(f"KG모바일 상세 추출 완료: 정상 {len(rows)}건, 제외 {failed}건")
     if failed:
+        COLLECTION_FAILURES["KG모바일"] = f"상세 검증 실패 {failed}/{len(plans)}건"
         print(f"⚠️ 제외된 KG 요금제의 상세 진단은 {kg_diagnostic_path().name} 파일에 저장했습니다.")
     return rows
 
@@ -1396,6 +1413,8 @@ def compare_daily(previous, current):
 def sheet_rows(path):
     book = load_workbook(path, read_only=True, data_only=True)
     try:
+        if "부분수집" in book.sheetnames and "홈페이지" not in book.sheetnames:
+            raise ValueError("부분수집 파일은 정상 보고서나 비교 기준으로 사용할 수 없습니다")
         sheet = book["홈페이지"] if "홈페이지" in book else book.active
         if tuple(sheet.cell(1, i).value for i in range(1, 13)) != tuple(COLUMNS):
             raise RuntimeError(f"{path}: 요금제 열 A:L 형식이 다릅니다")
@@ -1468,10 +1487,14 @@ def restore_homepage_calculations(ws, captured, last_row):
 
 
 def write_report(rows, template, previous, output):
+    unavailable = {normalized(provider) for provider in COLLECTION_FAILURES}
+    rows = [row for row in rows if normalized(row.get("사업자")) not in unavailable]
     prepaid_count = sum(is_prepaid(row) for row in rows)
     if prepaid_count:
         print(f"선불 요금제 {prepaid_count}건 제외 (전체 사업자)")
         rows = [row for row in rows if not is_prepaid(row)]
+    if not rows:
+        raise RuntimeError("검증된 후불 요금제가 없어 보고서를 생성하지 않습니다")
     book = load_workbook(template)
     required = {"홈페이지", "참조", "가이드위반", "전일 대비 변동"}
     if not required.issubset(book.sheetnames):
@@ -1540,16 +1563,35 @@ def write_report(rows, template, previous, output):
     if diff.max_row > 1:
         diff.delete_rows(2, diff.max_row - 1)
     previous_rows = sheet_rows(previous) if previous else []
-    # 수집 실패 사업자는 삭제/가격 변동으로 판정하지 않는다.
-    previous_rows = [r for r in previous_rows if r.get("사업자") not in COLLECTION_FAILURES]
-    comparison_rows = [r for r in rows if r.get("사업자") not in COLLECTION_FAILURES]
-    changes = compare_daily(previous_rows, comparison_rows) if previous else []
+    previous_failed = set()
+    if previous:
+        prior = load_workbook(previous, read_only=True, data_only=True)
+        try:
+            previous_failed = failed_providers(prior)
+        finally:
+            prior.close()
+    # 어느 한쪽에서라도 미확인인 사업자는 양쪽에서 빼서 가짜 추가/삭제를 막는다.
+    observed = lambda items: {normalized(r.get("사업자")) for r in items if r.get("사업자")}
+    comparable = (observed(previous_rows) & observed(rows)) - {
+        normalized(name) for name in set(COLLECTION_FAILURES) | previous_failed
+    }
+    changes = compare_daily(
+        [r for r in previous_rows if normalized(r.get("사업자")) in comparable],
+        [r for r in rows if normalized(r.get("사업자")) in comparable],
+    ) if previous else []
     if COLLECTION_FAILURES:
         status = book.create_sheet("수집 오류") if "수집 오류" not in book.sheetnames else book["수집 오류"]
         status.delete_rows(1, status.max_row)
         status.append(["사업자", "상태", "오류"])
         for provider, error in COLLECTION_FAILURES.items():
             status.append([provider, "수집 실패: 이번 결과 및 변동 비교에서 제외", error])
+        status.freeze_panes = "A2"
+        status.column_dimensions["A"].width = 20
+        status.column_dimensions["B"].width = 45
+        status.column_dimensions["C"].width = 85
+        guide["K1"] = "일부 수집 실패: 정상 수집분 기준 (수집 오류 시트 참조)"
+    elif "수집 오류" in book.sheetnames:
+        del book["수집 오류"]
     for change in changes:
         diff.append(change)
     diff.auto_filter.ref = f"A1:K{max(1, len(changes) + 1)}"
@@ -1563,99 +1605,56 @@ def write_report(rows, template, previous, output):
     print(f"전일 대비: {len(changes)}건" if previous else "전일 파일이 없어 변동 내역은 비워 둡니다.")
 
 
+def collect_provider(browser, provider, crawl, *, incremental=False, allow_site_cert=False):
+    """A provider can publish its rows only after its entire collection succeeds."""
+    batch = []
+    try:
+        with browser.new_context(
+            locale="ko-KR", viewport={"width": 1440, "height": 1200},
+            ignore_https_errors=allow_site_cert,
+        ) as context:
+            page = context.new_page()
+            if incremental:
+                crawl(page, batch)
+            else:
+                batch = crawl(page)
+            if not batch:
+                raise RuntimeError("정상 후불 요금제 0건")
+    except Exception as exc:
+        reason = str(exc).split("\n", 1)[0] or "상세 없음"
+        COLLECTION_FAILURES.setdefault(provider, f"{type(exc).__name__}: {reason}")
+        traceback.print_exc()
+    if provider in COLLECTION_FAILURES:
+        print(f"⚠️ {provider} 미집계: {COLLECTION_FAILURES[provider]} / 다음 사업자 진행")
+        return []
+    return batch
+
+
 def crawl_all():
+    COLLECTION_FAILURES.clear()
     rows = []
     try:
         with sync_playwright() as p:
             browser = p.chromium.launch(headless=True, executable_path=str(edge_path()))
-            page = browser.new_page(locale="ko-KR", viewport={"width": 1440, "height": 1200})
-            rows.extend(crawl_freet(page))
-            rows.extend(crawl_mobing(page))
-            rows.extend(crawl_asia(page))
-            rows.extend(crawl_sugar(page))
-            rows.extend(crawl_siwol(page))
-            # 큰사람은 별도 탭에서 3회 시도. 실패가 다른 사업자의 탐색에 영향 없도록 분리.
-            eyagi_page = browser.new_page(locale="ko-KR", viewport={"width": 1440, "height": 1200})
-            try:
-                rows.extend(crawl_eyagi(eyagi_page))
-            except Exception as exc:
-                COLLECTION_FAILURES["큰사람"] = str(exc)
-                print(f"⚠️ 큰사람 수집 실패. 다음 사업자로 진행합니다: {exc}")
-            finally:
-                eyagi_page.close()
-            try:
-                rows.extend(crawl_kg(page))
-            except Exception as exc:
-                # KG 목록 API/접속 자체가 실패해도 다른 통신사 수집은 계속한다.
-                log_kg_diagnostic(
-                    plan_no=None,
-                    stage="KG 목록/API 전체",
-                    error=exc,
-                    summary=None,
-                    detail=None,
-                )
-                print(
-                    f"⚠️ KG모바일 수집 단계 실패. KG는 제외하고 다음 사업자로 진행합니다: "
-                    f"{type(exc).__name__}: {exc}"
-                )
-            # 이지모바일 KT/LG 동적 목록 표 추출. 실패해도 다음 사업자는 계속 수집.
-            easy_page = browser.new_page(locale="ko-KR", viewport={"width": 1440, "height": 1200})
-            try:
-                rows.extend(crawl_easy(easy_page))
-            except Exception as exc:
-                COLLECTION_FAILURES["이지모바일"] = str(exc).splitlines()[0]
-                print(f"⚠️ 이지모바일 수집 실패. 다음 사업자로 진행합니다: {exc}")
-            finally:
-                easy_page.close()
-            crawl_eyes(page, rows)
-            rows.extend(crawl_chance(page))
-            try:
-                rows.extend(crawl_mona(page))
-            except (PlaywrightError, RuntimeError) as exc:
-                COLLECTION_FAILURES["코나아이"] = str(exc)
-                print(f"⚠️ 코나아이 수집 실패. 이번 결과에서 제외하고 다음 사업자로 진행합니다: {exc}")
-            # 코나아이 접속 실패 시 Edge 오류 페이지의 이동이 뒤늦게 발생할 수 있다.
-            # 이후 일반 사이트 수집용 탭을 새로 준비한다.
-            next_page = browser.new_page(locale="ko-KR", viewport={"width": 1440, "height": 1200})
-            page.close()
-            page = next_page
-            # 사용자가 요청한 인증서 예외는 아정당 수집 컨텍스트에만 적용한다.
-            ajd_context = browser.new_context(
-                ignore_https_errors=True,
-                locale="ko-KR",
-                viewport={"width": 1440, "height": 1200},
+            # '사업자' 값과 같은 이름을 써야 이력/최저가가 동일한 사업자를 제외한다.
+            providers = (
+                ("프리티", crawl_freet), ("모빙", crawl_mobing), ("아시아모바일", crawl_asia),
+                ("슈가모바일", crawl_sugar), ("시월모바일", crawl_siwol), ("큰사람", crawl_eyagi),
+                ("KG모바일", crawl_kg), ("이지모바일", crawl_easy), ("아이즈비전", crawl_eyes),
+                ("찬스모바일", crawl_chance), ("코나아이", crawl_mona), ("아정당", crawl_ajd),
+                ("인스모바일", crawl_ins), ("KCT", crawl_tplus), ("토스모바일", crawl_toss),
+                ("에넥스텔레콤", crawl_amobile), ("조이텔", crawl_joytel), ("쉐이크모바일", crawl_shake),
             )
             try:
-                print("아정당: 전용 컨텍스트에서 HTTPS 인증서 오류 무시 후 수집")
-                ajd_page = ajd_context.new_page()
-                rows.extend(crawl_ajd(ajd_page))
-            except Exception as exc:
-                COLLECTION_FAILURES["아정당"] = str(exc)
-                print(f"⚠️ 아정당 수집 실패. 다음 사업자로 진행합니다: {exc}")
+                for provider, crawl in providers:
+                    rows.extend(collect_provider(
+                        browser, provider, crawl, incremental=provider in {"아이즈비전", "인스모바일"},
+                        allow_site_cert=provider == "아정당",
+                    ))
             finally:
-                # 예외 설정과 쿠키는 아정당 수집 종료 즉시 폐기한다.
-                ajd_context.close()
-            crawl_ins(page, rows)
-            rows.extend(crawl_tplus(page))
-            rows.extend(crawl_toss(page))
-            rows.extend(crawl_amobile(page))
-            joy_page = browser.new_page(locale="ko-KR", viewport={"width": 1440, "height": 1200})
-            try:
-                rows.extend(crawl_joytel(joy_page))
-            except Exception as exc:
-                COLLECTION_FAILURES["조이텔"] = str(exc).splitlines()[0]
-                print(f"⚠️ 조이텔 수집 실패. 조이텔은 제외하고 결과를 저장합니다: {exc}")
-            finally:
-                joy_page.close()
-            shake_page = browser.new_page(locale="ko-KR", viewport={"width": 1440, "height": 1200})
-            try:
-                rows.extend(crawl_shake(shake_page))
-            except Exception as exc:
-                COLLECTION_FAILURES["쉐이크모바일"] = str(exc).splitlines()[0]
-                print(f"⚠️ 쉐이크모바일 수집 실패. 쉐이크모바일은 제외하고 결과를 저장합니다: {exc}")
-            finally:
-                shake_page.close()
-            browser.close()
+                browser.close()
+            if not rows:
+                raise RuntimeError("정상 수집 사업자가 없어 보고서와 알림을 생성하지 않습니다")
     except Exception as exc:
         if rows:
             partial = Path(__file__).with_name(f"mvno_partial_{date.today():%Y%m%d}.xlsx")
@@ -1690,7 +1689,14 @@ def main():
     if not args.template.exists():
         raise FileNotFoundError(f"템플릿 파일을 스크립트와 같은 폴더에 두세요: {args.template}")
     if args.from_xlsx:
+        COLLECTION_FAILURES.clear()
         rows = sheet_rows(args.from_xlsx)
+        source = load_workbook(args.from_xlsx, read_only=True, data_only=True)
+        try:
+            for provider in failed_providers(source):
+                COLLECTION_FAILURES[provider] = "원본 보고서에서 수집 오류로 기록됨"
+        finally:
+            source.close()
     else:
         # 실패한 수집 결과로 날짜별 정상 스냅샷을 덮어쓰지 않는다.
         rows = crawl_all()
