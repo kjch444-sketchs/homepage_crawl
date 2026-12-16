@@ -1,14 +1,13 @@
 {
-  "run_stamp": "20261216_071258",
-  "run_id": "49660470952_1",
-  "run_url": "https://github.com/kjch444-sketchs/homepage_crawl/actions/runs/49660470952",
-  "plans": 1320,
+  "run_stamp": "20261216_204241",
+  "run_id": "49788409944_1",
+  "run_url": "https://github.com/kjch444-sketchs/homepage_crawl/actions/runs/49788409944",
+  "plans": 1576,
   "unavailable_providers": [
     "KCT",
     "KG모바일",
     "슈가모바일",
     "시월모바일",
-    "아이즈비전",
     "이지모바일",
     "인스모바일",
     "조이텔"
