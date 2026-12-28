@@ -1,8 +1,8 @@
 {
-  "run_stamp": "20261227_204230",
-  "run_id": "52103231133_1",
-  "run_url": "https://github.com/kjch444-sketchs/homepage_crawl/actions/runs/52103231133",
-  "plans": 1120,
+  "run_stamp": "20261228_081238",
+  "run_id": "52186342278_1",
+  "run_url": "https://github.com/kjch444-sketchs/homepage_crawl/actions/runs/52186342278",
+  "plans": 1427,
   "unavailable_providers": [
     "KCT",
     "KG모바일",
@@ -11,7 +11,6 @@
     "이지모바일",
     "인스모바일",
     "조이텔",
-    "큰사람",
     "프리티"
   ]
 }
